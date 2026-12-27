@@ -142,12 +142,16 @@ class ShearFlowDataset(Dataset):
 
         self._build_index()
 
+    def __getstate__(self) -> Dict[str, Any]:
+        """Spawned workers must open their own HDF5 handles after a parent preview."""
+        return {**self.__dict__, "_file_handles": {}, "_worker_pid": None}
+
     def _get_h5_handle(self, path: str) -> h5py.File:
         """Get or create cached HDF5 file handle for the current process."""
         pid = os.getpid()
         if self._worker_pid != pid:
+            self.close()
             self._worker_pid = pid
-            self._file_handles = {}
         if path not in self._file_handles or not getattr(self._file_handles[path].id, "valid", False):
             self._file_handles[path] = h5py.File(path, "r")
         return self._file_handles[path]
@@ -254,47 +258,45 @@ class ShearFlowDataset(Dataset):
             if self.preload_to_memory:
                 self._cached_data[f_idx] = self._load_full_file(self.file_paths[f_idx])
 
+    def _read_fields(self, h5: h5py.File, simulations: Union[int, slice], times: slice) -> np.ndarray:
+        """Read [u, v, p, s] with identical layout for cached and lazy windows."""
+        window = (simulations, times)
+        velocity = self._find_dset(h5, ["t1_fields/velocity", "velocity"])
+        if velocity is not None:
+            # One HDF5 selection for both components, including compressed chunks.
+            vel = np.asarray(velocity[window], dtype=np.float32)
+            if vel.shape[-1] == 2:
+                u, v = vel[..., 0], vel[..., 1]
+            elif vel.shape[-3] == 2:
+                u, v = vel[..., 0, :, :], vel[..., 1, :, :]
+            else:
+                raise ValueError(f"Unexpected velocity shape: {velocity.shape}")
+        elif "u" in h5 and "v" in h5:
+            u = np.asarray(h5["u"][window], dtype=np.float32)
+            v = np.asarray(h5["v"][window], dtype=np.float32)
+        else:
+            raise KeyError(f"Cannot find velocity fields in {h5.filename}")
+
+        def scalar_field(names: List[str]) -> np.ndarray:
+            dataset = self._find_dset(h5, names)
+            if dataset is None:
+                return np.zeros_like(u)
+            field = np.asarray(dataset[window], dtype=np.float32)
+            if field.ndim == u.ndim + 1 and field.shape[-1] == 1:
+                field = field.squeeze(-1)
+            return field
+
+        p = scalar_field(["t0_fields/pressure", "pressure"])
+        s = scalar_field(["t0_fields/tracer", "tracer", "s"])
+        # Downsample views before allocating the combined array. In preload mode
+        # this keeps only the requested resolution in the persistent cache.
+        step = self.downsample_factor if self.downsample_factor > 1 else 1
+        return np.stack([field[..., ::step, ::step] for field in (u, v, p, s)], axis=-3)
+
     def _load_full_file(self, path: str) -> np.ndarray:
-        """Load full file fields [u, v, p, s] into memory as float32 array (N_sim, T, 4, Ny, Nx)."""
+        """Load float32 fields at the requested resolution (N_sim, T, 4, Ny, Nx)."""
         with h5py.File(path, "r") as h5:
-            vel_ds = self._find_dset(h5, ["t1_fields/velocity", "velocity"])
-            if vel_ds is not None:
-                vel = np.asarray(vel_ds, dtype=np.float32)
-                if vel.shape[-1] == 2:
-                    u = vel[..., 0]
-                    v = vel[..., 1]
-                elif vel.shape[2] == 2:
-                    u = vel[:, :, 0]
-                    v = vel[:, :, 1]
-                else:
-                    raise ValueError(f"Unexpected velocity shape: {vel.shape}")
-            elif "u" in h5 and "v" in h5:
-                u = np.asarray(h5["u"], dtype=np.float32)
-                v = np.asarray(h5["v"], dtype=np.float32)
-            else:
-                raise KeyError(f"Cannot find velocity fields in {path}")
-
-            # Pressure
-            p_ds = self._find_dset(h5, ["t0_fields/pressure", "pressure"])
-            if p_ds is not None:
-                p = np.asarray(p_ds, dtype=np.float32)
-                if p.ndim == u.ndim + 1 and p.shape[-1] == 1:
-                    p = p.squeeze(-1)
-            else:
-                p = np.zeros_like(u)
-
-            # Tracer
-            s_ds = self._find_dset(h5, ["t0_fields/tracer", "tracer"])
-            if s_ds is not None:
-                s = np.asarray(s_ds, dtype=np.float32)
-                if s.ndim == u.ndim + 1 and s.shape[-1] == 1:
-                    s = s.squeeze(-1)
-            elif "s" in h5:
-                s = np.asarray(h5["s"], dtype=np.float32)
-            else:
-                s = np.zeros_like(u)
-
-            return np.stack([u, v, p, s], axis=2)
+            return self._read_fields(h5, slice(None), slice(None))
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -326,41 +328,9 @@ class ShearFlowDataset(Dataset):
             traj_slice = full_data[sim_idx, start_t:end_t]  # (L + H, 4, Ny, Nx)
         else:
             h5 = self._get_h5_handle(path)
-            vel_ds = self._find_dset(h5, ["t1_fields/velocity", "velocity"])
-            if vel_ds is not None:
-                if vel_ds.shape[-1] == 2:
-                    u = np.asarray(vel_ds[sim_idx, start_t:end_t, ..., 0], dtype=np.float32)
-                    v = np.asarray(vel_ds[sim_idx, start_t:end_t, ..., 1], dtype=np.float32)
-                else:
-                    u = np.asarray(vel_ds[sim_idx, start_t:end_t, 0], dtype=np.float32)
-                    v = np.asarray(vel_ds[sim_idx, start_t:end_t, 1], dtype=np.float32)
-            else:
-                u = np.asarray(h5["u"][sim_idx, start_t:end_t], dtype=np.float32)
-                v = np.asarray(h5["v"][sim_idx, start_t:end_t], dtype=np.float32)
-
-            p_ds = self._find_dset(h5, ["t0_fields/pressure", "pressure"])
-            if p_ds is not None:
-                p = np.asarray(p_ds[sim_idx, start_t:end_t], dtype=np.float32)
-                if p.ndim == 4 and p.shape[-1] == 1:
-                    p = p.squeeze(-1)
-            else:
-                p = np.zeros_like(u)
-
-            s_ds = self._find_dset(h5, ["t0_fields/tracer", "tracer"])
-            if s_ds is not None:
-                s = np.asarray(s_ds[sim_idx, start_t:end_t], dtype=np.float32)
-                if s.ndim == 4 and s.shape[-1] == 1:
-                    s = s.squeeze(-1)
-            else:
-                s = np.zeros_like(u)
-
-            traj_slice = np.stack([u, v, p, s], axis=1)
+            traj_slice = self._read_fields(h5, sim_idx, slice(start_t, end_t))
 
         tensor_slice = torch.from_numpy(traj_slice)
-
-        if self.downsample_factor > 1:
-            # Downsample spatial dimensions by factor
-            tensor_slice = tensor_slice[..., :: self.downsample_factor, :: self.downsample_factor]
 
         if self.normalizer is not None:
             tensor_slice = self.normalizer.normalize(tensor_slice)
