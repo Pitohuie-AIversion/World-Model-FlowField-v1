@@ -74,7 +74,7 @@ class ShearFlowDataset(Dataset):
         horizon: Prediction frame count H (default: 1).
         stride: Stride between window starts within a trajectory (default: 1).
         normalizer: Optional FieldNormalizer instance.
-        preload_to_memory: If True, load all data into RAM for faster training.
+        preload_to_memory: If True, cache the selected trajectories in RAM.
         downsample_factor: Optional spatial downsampling factor (e.g. 2 for 256x512 -> 128x256).
     """
 
@@ -136,6 +136,7 @@ class ShearFlowDataset(Dataset):
         # Window entry: (file_idx, sim_idx, start_t, split_t, end_t, re, sc)
         self.samples: List[Tuple[int, int, int, int, int, float, float]] = []
         self._cached_data: Dict[int, np.ndarray] = {}
+        self._cache_rows: Dict[Tuple[int, int], int] = {}
         self._time_data: Dict[int, np.ndarray] = {}
         self._worker_pid: Optional[int] = None
         self._file_handles: Dict[str, h5py.File] = {}
@@ -248,15 +249,25 @@ class ShearFlowDataset(Dataset):
                     stride=self.stride,
                 )
 
-                for sim_idx in range(n_sims):
-                    if self.allowed_set is not None and (path, sim_idx) not in self.allowed_set:
-                        continue
-
+                selected = [
+                    i for i in range(n_sims)
+                    if self.allowed_set is None or (path, i) in self.allowed_set
+                ]
+                for row, sim_idx in enumerate(selected):
                     for start_t, split_t, end_t in windows:
                         self.samples.append((f_idx, sim_idx, start_t, split_t, end_t, re_val, sc_val))
 
-            if self.preload_to_memory:
-                self._cached_data[f_idx] = self._load_full_file(self.file_paths[f_idx])
+                    if self.preload_to_memory:
+                        # Different splits can share a file. Stage only one selected
+                        # trajectory at a time and keep source IDs in the sample index.
+                        fields = self._read_fields(h5, sim_idx, slice(None))
+                        if row == 0:
+                            self._cached_data[f_idx] = np.empty(
+                                (len(selected), *fields.shape), dtype=fields.dtype
+                            )
+                        self._cached_data[f_idx][row] = fields
+                        self._cache_rows[f_idx, sim_idx] = row
+                        del fields
 
     def _read_fields(self, h5: h5py.File, simulations: Union[int, slice], times: slice) -> np.ndarray:
         """Read [u, v, p, s] with identical layout for cached and lazy windows."""
@@ -293,11 +304,6 @@ class ShearFlowDataset(Dataset):
         step = self.downsample_factor if self.downsample_factor > 1 else 1
         return np.stack([field[..., ::step, ::step] for field in (u, v, p, s)], axis=-3)
 
-    def _load_full_file(self, path: str) -> np.ndarray:
-        """Load float32 fields at the requested resolution (N_sim, T, 4, Ny, Nx)."""
-        with h5py.File(path, "r") as h5:
-            return self._read_fields(h5, slice(None), slice(None))
-
     def __len__(self) -> int:
         return len(self.samples)
 
@@ -324,8 +330,8 @@ class ShearFlowDataset(Dataset):
         cluster_id = int(meta.get("cluster_id", -1))
 
         if self.preload_to_memory and f_idx in self._cached_data:
-            full_data = self._cached_data[f_idx]
-            traj_slice = full_data[sim_idx, start_t:end_t]  # (L + H, 4, Ny, Nx)
+            row = self._cache_rows[f_idx, sim_idx]
+            traj_slice = self._cached_data[f_idx][row, start_t:end_t]  # (L + H, 4, Ny, Nx)
         else:
             h5 = self._get_h5_handle(path)
             traj_slice = self._read_fields(h5, sim_idx, slice(start_t, end_t))

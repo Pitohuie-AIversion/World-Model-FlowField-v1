@@ -126,3 +126,40 @@ def test_spawn_after_parent_reads_sample(tmp_path):
         assert dataset._file_handles[path].id.valid
     finally:
         dataset.close()
+
+
+@pytest.mark.parametrize("steps", [12, 13])
+def test_grouped_preload_reads_only_selected_trajectories(tmp_path, monkeypatch, steps):
+    path = str(tmp_path / "shear_flow_Reynolds_1e4_Schmidt_1e-1.hdf5")
+    u = np.arange(5 * steps * 5 * 9, dtype=np.float32).reshape(5, steps, 5, 9)
+    with h5py.File(path, "w") as h5:
+        h5.create_dataset("velocity", data=np.stack([u, -u], axis=-1), compression="gzip")
+        h5["time"] = np.arange(steps, dtype=np.float32)
+
+    selected = set()
+    read = h5py.Dataset.__getitem__
+
+    def track_read(dataset, key):
+        if dataset.name == "/velocity":
+            selected.update(np.atleast_1d(np.arange(dataset.shape[0])[key[0]]))
+        return read(dataset, key)
+
+    monkeypatch.setattr(h5py.Dataset, "__getitem__", track_read)
+    ds = ShearFlowDataset(
+        trajectories=[{"file_path": path, "traj_idx": i, "cluster_id": 10 + i} for i in (4, 1)],
+        history_length=4, horizon=2, stride=3, downsample_factor=2, preload_to_memory=True,
+    )
+    try:
+        assert selected == {1, 4}
+        assert ds._cached_data[0].shape == (2, steps, 4, 3, 5)
+        assert len(ds) == 6
+        for index, (sim, start) in enumerate((s, t) for s in (1, 4) for t in (0, 3, 6)):
+            sample = ds[index]
+            assert sample["traj_idx"].item() == sim
+            assert sample["cluster_id"].item() == 10 + sim
+            assert sample["start_t"].item() == start
+            frames = torch.cat([sample["history"], sample["future"]])
+            torch.testing.assert_close(frames[:, 0], torch.from_numpy(u[sim, start:start + 6, ::2, ::2]))
+            torch.testing.assert_close(sample["time"], torch.arange(start, start + 6, dtype=torch.float32))
+    finally:
+        ds.close()
