@@ -102,6 +102,7 @@ def test_shear_flow_dataset_handle_caching_and_close():
         _ = dataset[0]
         assert dataset._worker_pid == os.getpid()
         handle_new = dataset._file_handles[mock_file]
+        assert not handle1.id.valid
         assert handle_new.id.valid
 
         # Calling close() cleanly closes all open handles
